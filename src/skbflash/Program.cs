@@ -1,0 +1,178 @@
+using System.Globalization;
+using SkbFlash;
+
+const string Usage = """
+skbflash - firmware and screen-graphics flasher for Sonix-based keyboards (Windows)
+
+  skbflash list [--all]                     show keyboards that expose a Sonix command interface
+  skbflash isp info  [device options]       enter the ROM bootloader, print chip / security / checksum, return to normal
+  skbflash isp flash <firmware.bin> [--yes] [--force] [device options]
+                                            erase + program + verify the MCU firmware (dry run without --yes)
+  skbflash isp exit  [device options]       leave the ROM bootloader and start the firmware (recovery)
+  skbflash spi flash <image.bin> [--yes] [device options]
+                                            write screen graphics to the external SPI flash from address 0
+
+Device options:
+  --dev VID:PID        pick the keyboard (for example 0C45:800A); optional when only one is connected
+  --cmd-page HEX       usage page of the 65-byte command interface (default FF13)
+  --data-page HEX      usage page of the 4097-byte screen data interface (default FF68)
+  --no-reboot          the keyboard is already in the ROM bootloader (skip the reboot magic)
+
+Every write needs --yes. Close the vendor's keyboard app first. Use the USB cable, not the wireless dongle.
+""";
+
+if (args.Length == 0 || args[0] is "-h" or "--help" or "help") { Console.WriteLine(Usage); return 0; }
+
+string? Opt(string name) { int i = Array.IndexOf(args, name); return i >= 0 && i + 1 < args.Length ? args[i + 1] : null; }
+bool Flag(string name) => args.Contains(name);
+ushort Hex(string? s, ushort def) => s is null ? def : ushort.Parse(s.Replace("0x", "", StringComparison.OrdinalIgnoreCase), NumberStyles.HexNumber);
+void Log(string s) => Console.WriteLine(s);
+
+ushort cmdPage = Hex(Opt("--cmd-page"), 0xFF13), dataPage = Hex(Opt("--data-page"), 0xFF68);
+
+try
+{
+    return (args[0], args.Length > 1 ? args[1] : "") switch
+    {
+        ("list", _) => List(),
+        ("isp", "info") => IspInfo(),
+        ("isp", "flash") when args.Length > 2 => IspFlash(args[2]),
+        ("isp", "exit") => IspExit(),
+        ("spi", "flash") when args.Length > 2 => SpiFlash(args[2]),
+        _ => Bad(),
+    };
+}
+catch (Exception ex)
+{
+    Console.WriteLine($"Error: {ex.Message}");
+    return 1;
+}
+
+int Bad() { Console.WriteLine(Usage); return 2; }
+
+int List()
+{
+    var all = Hid.Enumerate();
+    var groups = all.GroupBy(i => i.Id).OrderBy(g => g.Key).ToList();
+    int shown = 0;
+    foreach (var g in groups)
+    {
+        bool sonix = g.Any(i => i.IsCommand(cmdPage));
+        if (!sonix && !Flag("--all")) continue;
+        shown++;
+        var name = g.Select(i => i.Product).FirstOrDefault(p => p.Length > 0) ?? "";
+        Console.WriteLine($"{g.Key}  {name}{(sonix ? "  [Sonix command interface found]" : "")}");
+        foreach (var i in g.OrderBy(i => i.UsagePage))
+        {
+            string role = i.IsCommand(cmdPage) ? "  <- commands / ISP" : i.IsData(dataPage) ? "  <- screen data" : "";
+            Console.WriteLine($"    page {i.UsagePage:X4} usage {i.Usage:X4}  in {i.InputLength,4}  out {i.OutputLength,4}  feature {i.FeatureLength,3}{role}");
+        }
+    }
+    if (shown == 0)
+        Console.WriteLine(Flag("--all") ? "No HID devices found." : $"No keyboard with a 65-byte feature interface on page {cmdPage:X4}. Try --all, or plug in the USB cable.");
+    return 0;
+}
+
+HidInterface Command()
+{
+    var all = Hid.Enumerate();
+    var dev = Opt("--dev");
+    var candidates = all.Where(i => i.IsCommand(cmdPage)).ToList();
+    if (dev is not null)
+    {
+        var parts = dev.Split(':');
+        ushort vid = Hex(parts[0], 0), pid = Hex(parts.ElementAtOrDefault(1), 0);
+        candidates = candidates.Where(i => i.Vid == vid && i.Pid == pid).ToList();
+        if (candidates.Count == 0) throw new InvalidOperationException($"{dev} has no 65-byte command interface on page {cmdPage:X4}. Run 'skbflash list --all'.");
+    }
+    var ids = candidates.Select(i => i.Id).Distinct().ToList();
+    if (ids.Count == 0) throw new InvalidOperationException("No Sonix keyboard found. Plug in the USB cable and close the vendor app. Run 'skbflash list'.");
+    if (ids.Count > 1) throw new InvalidOperationException($"Several keyboards found ({string.Join(", ", ids)}). Pick one with --dev VID:PID.");
+    var c = candidates[0];
+    Log($"Keyboard {c.Id} {c.Product}");
+    return c;
+}
+
+Isp.IspInfo? EnterIsp(Isp isp)
+{
+    if (!Flag("--no-reboot"))
+    {
+        Log("Sending the reboot-to-bootloader command (the keyboard stops typing until the end)...");
+        if (!isp.Reboot()) Log("  reboot command was not accepted; checking whether the bootloader is already running");
+    }
+    var info = isp.Info();
+    if (info is null)
+    {
+        Log("The ROM bootloader did not answer. This keyboard's firmware may not support the Sonix reboot command.");
+        return null;
+    }
+    Log($"Chip: family {info.Family} id {info.ChipId} rev {info.Revision} -> {info.Chip?.Name ?? "unknown"}" +
+        $"{(info.Chip is { Tested: true } ? "" : " (not tested)")}, code security CS{info.SecurityLevel}, flash checksum 0x{isp.Checksum():X4}");
+    return info;
+}
+
+int IspInfo()
+{
+    using var isp = new Isp(Command(), Log);
+    var info = EnterIsp(isp);
+    if (info is null) return 1;
+    Log(isp.UserMode() ? "Back to normal mode." : "Could not leave the bootloader; run 'skbflash isp exit'.");
+    return 0;
+}
+
+int IspExit()
+{
+    using var isp = new Isp(Command(), Log);
+    Log(isp.UserMode() ? "Return-to-firmware sent. The keyboard should type again." : "Command not accepted.");
+    return 0;
+}
+
+int IspFlash(string file)
+{
+    var fw = File.ReadAllBytes(file);
+    Log($"Image {Path.GetFileName(file)}: {fw.Length:N0} bytes, checksum 0x{Isp.Sum(fw):X4}");
+    if (!Flag("--yes"))
+    {
+        Log("Dry run: nothing is sent. Add --yes to enter the bootloader, erase and program.");
+        return 0;
+    }
+    using var isp = new Isp(Command(), Log);
+    var info = EnterIsp(isp);
+    if (info is null) return 1;
+
+    int size = info.Chip?.FlashBytes ?? 0;
+    if (info.Chip is null && !Flag("--force"))
+    {
+        Log("Unknown chip: refusing to erase it. If you know its flash size matches the image, add --force.");
+        isp.UserMode();
+        return 1;
+    }
+    if (info.Chip is null) size = fw.Length;
+    if (fw.Length != size || size % 1024 != 0)
+    {
+        Log($"The image must be exactly {size:N0} bytes for {info.Chip?.Name ?? "this chip"}. Nothing was erased.");
+        isp.UserMode();
+        return 1;
+    }
+    if (!isp.Flash(fw, info)) return 1;
+    Log(isp.UserMode() ? "[5/5] firmware started. Done." : "Flashed, but could not start it; run 'skbflash isp exit'.");
+    return 0;
+}
+
+int SpiFlash(string file)
+{
+    var img = File.ReadAllBytes(file);
+    if (img.Length % Spi.Block != 0) Array.Resize(ref img, (img.Length + Spi.Block - 1) / Spi.Block * Spi.Block);
+    int blocks = img.Length / Spi.Block;
+    if (blocks > 0xFFFF) { Log("Image too large (more than 65535 blocks)."); return 1; }
+    Log($"Image {Path.GetFileName(file)}: {blocks} blocks, SPI 0x000000..0x{img.Length - 1:X6}");
+    var cmd = Command();
+    var data = Hid.Enumerate(cmd.Vid).FirstOrDefault(i => i.Pid == cmd.Pid && i.IsData(dataPage))
+               ?? throw new InvalidOperationException($"No 4097-byte screen data interface on page {dataPage:X4}: this keyboard may not have a screen, or uses another page (see 'skbflash list').");
+    if (!Flag("--yes"))
+    {
+        Log("Dry run: nothing is sent. Add --yes to write. Everything from address 0 up to the end of the image is replaced.");
+        return 0;
+    }
+    return Spi.Flash(cmd, data, img, Log) ? 0 : 1;
+}

@@ -1,0 +1,8 @@
+bin/
+obj/
+publish/
+.vs/
+*.user
+# never commit vendor firmware or screen images
+*.bin
+*.rgb565
