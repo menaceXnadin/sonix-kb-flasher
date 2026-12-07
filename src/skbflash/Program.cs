@@ -7,6 +7,8 @@ skbflash - firmware and screen-graphics flasher for Sonix-based keyboards (Windo
   skbflash list [--all]                     show keyboards that expose a Sonix command interface
   skbflash extract <updater.exe> [-o firmware.bin] [--name N] [--list]
                                             copy the firmware image out of a vendor updater (nothing is run)
+  skbflash checksum <firmware.bin> [--fix --to HEX --at HEX [-o out.bin]]
+                                            show the 16-bit word sum; --fix sets the halfword at --at so it equals --to
   skbflash isp info  [device options]       enter the ROM bootloader, print chip / security / checksum, return to normal
   skbflash isp flash <firmware.bin> [--yes] [--force] [device options]
                                             erase + program + verify the MCU firmware (dry run without --yes)
@@ -38,6 +40,7 @@ try
     {
         ("list", _) => List(),
         ("extract", _) when args.Length > 1 => ExtractFw(args[1]),
+        ("checksum", _) when args.Length > 1 => ChecksumCmd(args[1]),
         ("isp", "info") => IspInfo(),
         ("isp", "flash") when args.Length > 2 => IspFlash(args[2]),
         ("isp", "exit") => IspExit(),
@@ -52,6 +55,31 @@ catch (Exception ex)
 }
 
 int Bad() { Console.WriteLine(Usage); return 2; }
+
+int ChecksumCmd(string file)
+{
+    var fw = File.ReadAllBytes(file);
+    ushort sum = Isp.Sum(fw);
+    Log($"{Path.GetFileName(file)}: {fw.Length:N0} bytes, word sum 0x{sum:X4}");
+    if (!Flag("--fix")) return 0;
+    if (Opt("--to") is null || Opt("--at") is null) { Log("--fix needs --to HEX (wanted sum, e.g. C112) and --at HEX (offset of a spare halfword)."); return 2; }
+    ushort want = Hex(Opt("--to"), 0);
+    int at = int.Parse(Opt("--at")!.Replace("0x", "", StringComparison.OrdinalIgnoreCase), NumberStyles.HexNumber);
+    if (at < 0 || at % 2 != 0 || at + 2 > fw.Length) { Log("--at must be an even offset inside the file."); return 2; }
+    ushort old = BitConverter.ToUInt16(fw, at);
+    if (old != 0xFFFF && !Flag("--force"))
+    {
+        Log($"The halfword at 0x{at:X} is 0x{old:X4}, not erased (0xFFFF). Pick a spare location, or add --force if it is your own compensation word.");
+        return 1;
+    }
+    BitConverter.GetBytes((ushort)0).CopyTo(fw, at);
+    BitConverter.GetBytes((ushort)(want - Isp.Sum(fw))).CopyTo(fw, at);
+    var outPath = Opt("-o") ?? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(file))!, Path.GetFileNameWithoutExtension(file) + "_fixed.bin");
+    if (File.Exists(outPath) && !Flag("--force")) { Log($"{outPath} exists; choose another name with -o."); return 1; }
+    File.WriteAllBytes(outPath, fw);
+    Log($"Set 0x{at:X} = 0x{BitConverter.ToUInt16(fw, at):X4} -> word sum 0x{Isp.Sum(fw):X4}. Saved {outPath}");
+    return 0;
+}
 
 int ExtractFw(string exe)
 {
