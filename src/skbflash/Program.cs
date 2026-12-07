@@ -5,6 +5,8 @@ const string Usage = """
 skbflash - firmware and screen-graphics flasher for Sonix-based keyboards (Windows)
 
   skbflash list [--all]                     show keyboards that expose a Sonix command interface
+  skbflash extract <updater.exe> [-o firmware.bin] [--name N] [--list]
+                                            copy the firmware image out of a vendor updater (nothing is run)
   skbflash isp info  [device options]       enter the ROM bootloader, print chip / security / checksum, return to normal
   skbflash isp flash <firmware.bin> [--yes] [--force] [device options]
                                             erase + program + verify the MCU firmware (dry run without --yes)
@@ -35,6 +37,7 @@ try
     return (args[0], args.Length > 1 ? args[1] : "") switch
     {
         ("list", _) => List(),
+        ("extract", _) when args.Length > 1 => ExtractFw(args[1]),
         ("isp", "info") => IspInfo(),
         ("isp", "flash") when args.Length > 2 => IspFlash(args[2]),
         ("isp", "exit") => IspExit(),
@@ -49,6 +52,53 @@ catch (Exception ex)
 }
 
 int Bad() { Console.WriteLine(Usage); return 2; }
+
+int ExtractFw(string exe)
+{
+    var res = Extract.RcData(exe);
+    var sums = res.Select(r => Extract.AsChecksumText(r.Data)).OfType<ushort>().ToHashSet();
+    if (Flag("--list") || res.Count == 0)
+    {
+        Log(res.Count == 0 ? "This file has no RCDATA resources: it is not an updater of the supported kind." : "RCDATA resources:");
+        foreach (var r in res)
+        {
+            var cs = Extract.AsChecksumText(r.Data);
+            Log($"  {r.Name,-8} {r.Data.Length,10:N0} bytes" +
+                (cs is ushort c ? $"  hex text \"{c:X4}\"" : Extract.IsFirmwareSize(r.Data.Length) ? $"  firmware-sized, word sum 0x{Isp.Sum(r.Data):X4}" : ""));
+        }
+        if (res.Count == 0 || Flag("--list")) return res.Count == 0 ? 1 : 0;
+    }
+
+    var candidates = Opt("--name") is { } name
+        ? res.Where(r => r.Name == name).ToList()
+        : res.Where(r => Extract.IsFirmwareSize(r.Data.Length)).ToList();
+    if (candidates.Count > 1 && sums.Count > 0)
+        candidates = candidates.Where(r => sums.Contains(Isp.Sum(r.Data))).DefaultIfEmpty(candidates[0]).ToList();
+    if (candidates.Count != 1)
+    {
+        Log(candidates.Count == 0
+            ? "No firmware-sized resource found. Run with --list to see what the file contains, then pick one with --name."
+            : $"Several possible images ({string.Join(", ", candidates.Select(c => c.Name))}). Pick one with --name (see --list).");
+        return 1;
+    }
+
+    var fw = candidates[0];
+    ushort sum = Isp.Sum(fw.Data);
+    // Sonix ISP Tool updaters store the target keyboard's VID and PID as hex text resources right after each other.
+    var hex = res.Select(r => (r.Name, Value: Extract.AsChecksumText(r.Data))).Where(x => x.Value is not null).ToList();
+    int vidAt = hex.FindIndex(x => x.Value == 0x0C45);
+    if (vidAt >= 0 && vidAt + 1 < hex.Count) Log($"Updater is for keyboard {hex[vidAt].Value:X4}:{hex[vidAt + 1].Value:X4} (compare with 'skbflash list')");
+    Log($"Firmware: resource {fw.Name}, {fw.Data.Length:N0} bytes, word sum 0x{sum:X4}");
+    Log(sums.Count == 0 ? "  (the updater has no checksum entry to compare with)"
+        : sums.Contains(sum) ? "  matches the checksum stored in the updater: the image is complete"
+        : "  WARNING: no checksum entry in the updater matches this image; check it before flashing");
+
+    var outPath = Opt("-o") ?? Path.GetFileNameWithoutExtension(exe) + $"_firmware_0x{sum:X4}.bin";
+    if (File.Exists(outPath)) { Log($"{outPath} already exists; choose another name with -o."); return 1; }
+    File.WriteAllBytes(outPath, fw.Data);
+    Log($"Saved {Path.GetFullPath(outPath)}");
+    return 0;
+}
 
 int List()
 {

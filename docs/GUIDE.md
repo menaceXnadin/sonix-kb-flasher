@@ -7,8 +7,11 @@
   send commands in the middle of a flash.
 - **Have a known-good firmware image first.** The ROM bootloader can't read the existing firmware back, so
   there is no "backup" step. Your restore path is the vendor's own firmware:
-  - Many vendor updaters (`*.exe` "firmware update" tools) contain the raw image. Keep a copy of the updater in any
-    case: if something goes wrong, it can usually restore the keyboard.
+  - Download the brand's firmware updater (`*.exe` "firmware update" tool) for your exact model and run
+    `skbflash extract Updater.exe`. It saves the stock firmware as a `.bin` without running the updater. It prints
+    the keyboard ID the updater is for (compare with `skbflash list`) and whether the image matches the checksum the
+    updater stores. If `extract` says the file isn't supported, run it with `--list` and open an issue.
+  - Keep a copy of the updater too: it is the brand's own restore path.
   - Write down the checksum `skbflash isp info` reports **before** flashing anything. Re-flashing the original image
     should give the same number back.
 - Use a laptop on battery or a desktop that won't sleep. Don't unplug during a flash.

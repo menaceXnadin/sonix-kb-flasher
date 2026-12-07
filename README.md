@@ -3,11 +3,12 @@
 A small Windows command-line tool (`skbflash`) that flashes keyboards built on **Sonix SN32F2xx** chips over the
 normal USB cable. You don't need to open the case, short pins or use the vendor's updater.
 
-It does two jobs:
+It does three jobs:
 
-| | What it writes | How |
+| | What it does | How |
 |---|---|---|
 | **`isp`** | The keyboard's **MCU firmware** (the program that scans keys, runs lighting, draws the screen) | Asks the vendor firmware to jump into the chip's built-in ROM bootloader, then erases, programs and **verifies** the flash |
+| **`extract`** | Nothing; it **reads** a vendor firmware-updater `.exe` and saves the stock firmware inside it as a `.bin` | Opens the `.exe` as data only (nothing runs), finds the firmware-sized resource and checks it against the checksum the updater stores |
 | **`spi`** | The **screen graphics** on keyboards with a small TFT screen (boot animation, icons, backgrounds), stored on a separate SPI flash chip | Uses the keyboard's own "write graphics" vendor command; the MCU firmware is not touched |
 
 Many keyboards from AULA, AJAZZ and other brands use these chips and the same vendor driver family.
@@ -23,6 +24,8 @@ Many keyboards from AULA, AJAZZ and other brands use these chips and the same ve
 |---|---|---|---|---|
 | AULA NOVA75 | `0C45:800A` | SN32F290 (family 32, id 5) | ✅ flashed + verified many times | ✅ full 7.4 MB image |
 
+`extract` was tested on the AULA NOVA75 v1.17 updater: the output is byte-identical to the image the updater flashes.
+
 Other keyboards with the same chip and vendor firmware should work. If you try one, please open an issue with the
 output of `skbflash list` and `skbflash isp info`, so it can be added to this table.
 
@@ -30,6 +33,7 @@ output of `skbflash list` and `skbflash isp info`, so it can be added to this ta
 
 ```text
 skbflash list                                  # find your keyboard and its interfaces
+skbflash extract Vendor_Updater.exe            # copy the stock firmware out of the brand's updater (your backup)
 skbflash isp info                              # read-only: chip type, security level, flash checksum
 skbflash isp flash my_firmware.bin             # dry run: checks the file, sends nothing
 skbflash isp flash my_firmware.bin --yes       # erase + program + verify, then start the firmware
